@@ -1,0 +1,47 @@
+# Pull-request check: the deploy.yml environment choices match environments/*.env, and every environment file
+# is a release environment that resolves to exactly one account file. No AWS calls and no credentials.
+name: check
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    # vars.OLI_RESOLVE_RUNS_ON unset: fromJSON('') fails before the job starts (the intended refusal).
+    runs-on: ${{ fromJSON(vars.OLI_RESOLVE_RUNS_ON) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Environment choices match environments/*.env
+        run: bash tools/gen-environment-choices.sh --check
+
+      - name: Lint environment files
+        run: |
+          fail=0 n=0
+          err() { echo "::error::$1: $2"; fail=1; }
+          for f in environments/*.env; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f" .env)"
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || { echo "::error::an environment file name is not valid"; fail=1; continue; }
+            n=$((n+1))
+            ACCOUNT="$(bash tools/env-value.sh ACCOUNT "$f")" || { err "$name" "ACCOUNT could not be read"; continue; }
+            CUSTOMER="$(bash tools/env-value.sh CUSTOMER "$f")" || { err "$name" "CUSTOMER could not be read"; continue; }
+            DEPLOY_CLASS="$(bash tools/env-value.sh DEPLOY_CLASS "$f")" || { err "$name" "DEPLOY_CLASS could not be read"; continue; }
+            [ -n "$ACCOUNT" ] || err "$name" "ACCOUNT is missing"
+            [ -n "$CUSTOMER" ] || err "$name" "CUSTOMER is missing"
+            [ "$DEPLOY_CLASS" = "release" ] || err "$name" "DEPLOY_CLASS must be release"
+            bash tools/gh-resolve.sh "$name" >/dev/null || err "$name" "does not resolve with gh-resolve.sh (reason above)"
+          done
+          echo "$n environment file(s) checked"
+          [ "$fail" -eq 0 ]
