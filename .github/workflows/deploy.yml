@@ -1,0 +1,349 @@
+# Deploys one signed Oli release to one environment.
+#   resolve (no AWS, no approval): main + dispatch guard, environment -> account, GitHub Environment protection,
+#     download + verify the release, prod promotion gate, summary.
+#   deploy (held by the GitHub Environment's protection rules): same guard, re-resolve, GitHub deployment,
+#     short-lived AWS credentials, download + verify again (same zip as resolve), check-zip, unzip, oli-deploy.sh,
+#     final deployment status, temp dirs removed.
+# Rule for every step: no ${ { } } expression inside a run: script. Inputs and job outputs reach scripts through
+# env: and are used as "$VAR" (test/workflow-yaml.test.sh enforces it).
+# GH_TOKEN / GH_ENTERPRISE_TOKEN (gh reads GH_TOKEN for github.com, GH_ENTERPRISE_TOKEN for a GHES host, GH_HOST
+# set below) are given only to the steps that call gh, never job-wide: the package's oli-deploy.sh never sees them.
+# The environment options list is generated: tools/gen-environment-choices.sh (check.yml runs it with --check).
+name: deploy
+run-name: deploy ${{ inputs.release }} to ${{ inputs.environment }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag, e.g. dcas-v1.0.0-p1.0.3
+        required: true
+        type: string
+      environment:
+        description: Environment (environments/<name>.env)
+        required: true
+        type: choice
+        options:
+          - DCASProd
+          - DCASTest
+      plan_only:
+        description: Create and describe the change set only; never execute it
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  deployments: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    # vars.OLI_RESOLVE_RUNS_ON is a JSON runs-on value ("ubuntu-latest" or {"group":"oli-resolve"}). When it is
+    # unset, fromJSON('') fails while the job is set up, before any step runs: the intended early refusal.
+    runs-on: ${{ fromJSON(vars.OLI_RESOLVE_RUNS_ON) }}
+    timeout-minutes: 20
+    # A job-level block replaces the top-level one. actions: read is what GITHUB_TOKEN needs for
+    # GET /repos/{repo}/environments/{name} (gh-env-protection.sh); deployments: read for the promotion gate.
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+    outputs:
+      account: ${{ steps.resolve.outputs.account }}
+      tier: ${{ steps.resolve.outputs.tier }}
+      runs_on: ${{ steps.resolve.outputs.runs_on }}
+      stack_environment: ${{ steps.resolve.outputs.stack_environment }}
+      zip_sha256: ${{ steps.fetch.outputs.zip_sha256 }}
+    env:
+      RELEASE_INPUT: ${{ inputs.release }}
+      ENVIRONMENT_INPUT: ${{ inputs.environment }}
+      PLAN_ONLY_INPUT: ${{ inputs.plan_only }}
+    steps:
+      - name: Refuse unless dispatched on main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::deploy runs only from workflow_dispatch on refs/heads/main"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Refuse steering environment variables
+        run: bash tools/guard-env.sh
+
+      - name: Point gh at this server
+        run: |
+          host="${GITHUB_SERVER_URL#https://}"
+          [[ "$host" =~ ^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$ ]] || { echo "::error::GITHUB_SERVER_URL is not an https host"; exit 1; }
+          echo "GH_HOST=$host" >> "$GITHUB_ENV"
+
+      - name: Resolve environment and account
+        id: resolve
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          [[ "$RELEASE_INPUT" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] \
+            || die "release is not a dcas-v<x.y.z>-p<x.y.z> tag"
+          case "$PLAN_ONLY_INPUT" in true|false) ;; *) die "plan_only must be true or false" ;; esac
+          R="$(bash tools/gh-resolve.sh "$ENVIRONMENT_INPUT")" || die "gh-resolve.sh refused the environment (reason above)"
+          get() { printf '%s\n' "$R" | sed -n "s/^$1=//p" | head -n 1; }
+          [ "$(get GH_ENVIRONMENT)" = "$ENVIRONMENT_INPUT" ] || die "gh-resolve.sh resolved a different environment"
+          ACCOUNT="$(get ACCOUNT)" TIER="$(get TIER)" RUNS_ON="$(get RUNS_ON)"
+          STACK="$(get STACK_ENVIRONMENT)" MINREV="$(get MIN_REVIEWERS)"
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "ACCOUNT is not a 12-digit account id"
+          case "$TIER" in nonprod|preprod|prod) ;; *) die "TIER is not valid" ;; esac
+          [[ "$STACK" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "ENVIRONMENT is not valid"
+          [[ "$MINREV" =~ ^[0-9]{1,3}$ ]] || die "MIN_REVIEWERS is not valid"
+          case "$RUNS_ON" in ""|*$'\n'*) die "RUNS_ON is not one line" ;; esac
+          printf '%s' "$RUNS_ON" | jq -e 'type == "string" or type == "object"' >/dev/null 2>&1 || die "RUNS_ON is not JSON"
+          {
+            echo "account=$ACCOUNT"
+            echo "tier=$TIER"
+            echo "runs_on=$RUNS_ON"
+            echo "stack_environment=$STACK"
+            echo "min_reviewers=$MINREV"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the GitHub Environment's protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          TIER: ${{ steps.resolve.outputs.tier }}
+          MIN_REVIEWERS: ${{ steps.resolve.outputs.min_reviewers }}
+        run: bash tools/gh-env-protection.sh "$GITHUB_REPOSITORY" "$ENVIRONMENT_INPUT" "$TIER" "$MIN_REVIEWERS"
+
+      - name: Download and verify the release
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          umask 077
+          OUT="$(mktemp -d "$RUNNER_TEMP/oli-verified.XXXXXX")" || die "cannot create a temp dir"
+          echo "OLI_RESOLVE_DIR=$OUT" >> "$GITHUB_ENV"
+          LOG="$(bash tools/gh-fetch-release.sh "$GITHUB_REPOSITORY" "$RELEASE_INPUT" "environments/$ENVIRONMENT_INPUT.env" "$OUT")" \
+            || die "gh-fetch-release.sh refused the release (reason above)"
+          ZIP="$(printf '%s\n' "$LOG" | tail -n 1 | sed -n -E 's/^ZIP_SHA256=([0-9a-f]{64})$/\1/p')"
+          KEY_ID="$(printf '%s\n' "$LOG" | sed -n -E 's/^verified .* key=([0-9a-f]{16})$/\1/p' | head -n 1)"
+          [ -n "$ZIP" ] || die "could not read the verified zip SHA-256"
+          [ -n "$KEY_ID" ] || die "could not read the signature key id"
+          echo "zip_sha256=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "key_id=$KEY_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Promotion gate (prod)
+        if: steps.resolve.outputs.tier == 'prod'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          ZIP_SHA256: ${{ steps.fetch.outputs.zip_sha256 }}
+        run: bash tools/gh-promotion-gate.sh "$GITHUB_REPOSITORY" "$RELEASE_INPUT" "$ZIP_SHA256"
+
+      - name: Summary
+        env:
+          ACCOUNT: ${{ steps.resolve.outputs.account }}
+          TIER: ${{ steps.resolve.outputs.tier }}
+          ZIP_SHA256: ${{ steps.fetch.outputs.zip_sha256 }}
+          KEY_ID: ${{ steps.fetch.outputs.key_id }}
+        run: |
+          {
+            echo "## Oli deploy: resolved"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Release | \`$RELEASE_INPUT\` |"
+            echo "| Environment | \`$ENVIRONMENT_INPUT\` ($TIER) |"
+            echo "| Account | \`$ACCOUNT\` |"
+            echo "| Zip SHA-256 | \`$ZIP_SHA256\` |"
+            echo "| Signature key id | \`$KEY_ID\` |"
+            echo "| Plan only | $PLAN_ONLY_INPUT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temp dirs
+        if: always()
+        run: |
+          case "${OLI_RESOLVE_DIR:-}" in "$RUNNER_TEMP"/oli-*) rm -rf "$OLI_RESOLVE_DIR" ;; esac
+
+  deploy:
+    needs: resolve
+    # The GitHub Environment's protection rules (required reviewers, branch policy) hold this job until approved.
+    environment: ${{ inputs.environment }}
+    runs-on: ${{ fromJSON(needs.resolve.outputs.runs_on) }}
+    # one deployment per AWS account at a time. cancel-in-progress: false never cancels the running deploy, but
+    # GitHub keeps at most one pending run per group: a newer run that queues behind it cancels an older pending one.
+    concurrency:
+      group: deploy-${{ needs.resolve.outputs.account }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      deployments: write
+      id-token: write
+    timeout-minutes: 120
+    env:
+      RELEASE_INPUT: ${{ inputs.release }}
+      ENVIRONMENT_INPUT: ${{ inputs.environment }}
+      PLAN_ONLY_INPUT: ${{ inputs.plan_only }}
+    steps:
+      - name: Refuse unless dispatched on main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::deploy runs only from workflow_dispatch on refs/heads/main"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Refuse steering environment variables
+        run: bash tools/guard-env.sh
+
+      - name: Point gh at this server
+        run: |
+          host="${GITHUB_SERVER_URL#https://}"
+          [[ "$host" =~ ^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$ ]] || { echo "::error::GITHUB_SERVER_URL is not an https host"; exit 1; }
+          echo "GH_HOST=$host" >> "$GITHUB_ENV"
+
+      - name: Resolve again (must name the same account)
+        env:
+          WANT_ACCOUNT: ${{ needs.resolve.outputs.account }}
+          WANT_STACK_ENVIRONMENT: ${{ needs.resolve.outputs.stack_environment }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          [[ "$RELEASE_INPUT" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] \
+            || die "release is not a dcas-v<x.y.z>-p<x.y.z> tag"
+          case "$PLAN_ONLY_INPUT" in true|false) ;; *) die "plan_only must be true or false" ;; esac
+          R="$(bash tools/gh-resolve.sh "$ENVIRONMENT_INPUT")" || die "gh-resolve.sh refused the environment (reason above)"
+          get() { printf '%s\n' "$R" | sed -n "s/^$1=//p" | head -n 1; }
+          [ "$(get GH_ENVIRONMENT)" = "$ENVIRONMENT_INPUT" ] || die "gh-resolve.sh resolved a different environment"
+          [[ "$WANT_ACCOUNT" =~ ^[0-9]{12}$ ]] || die "the resolve job's account is not valid"
+          [ "$(get ACCOUNT)" = "$WANT_ACCOUNT" ] || die "ACCOUNT differs from the resolve job's"
+          STACK="$(get STACK_ENVIRONMENT)" ENV_FILE="$(get ENV_FILE)" ACCOUNT_FILE="$(get ACCOUNT_FILE)"
+          [[ "$STACK" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "ENVIRONMENT is not valid"
+          [ "$STACK" = "$WANT_STACK_ENVIRONMENT" ] || die "ENVIRONMENT differs from the resolve job's"
+          for p in "$ENV_FILE" "$ACCOUNT_FILE"; do
+            case "$p" in "$GITHUB_WORKSPACE"/*) ;; *) die "a resolved file is outside the workspace" ;; esac
+            case "$p" in *$'\n'*) die "a resolved file path is not one line" ;; esac
+          done
+          {
+            echo "OLI_STACK_ENVIRONMENT=$STACK"
+            echo "OLI_ENV_FILE=$ENV_FILE"
+            echo "OLI_ACCOUNT_FILE=$ACCOUNT_FILE"
+          } >> "$GITHUB_ENV"
+
+      - name: Create the GitHub deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          ZIP_SHA256: ${{ needs.resolve.outputs.zip_sha256 }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          [[ "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "the resolve job's zip SHA-256 is not valid"
+          case "$PLAN_ONLY_INPUT" in true|false) ;; *) die "plan_only must be true or false" ;; esac
+          # production_environment: true keeps this deployment out of auto-inactivation by any later status in
+          # the same environment (including the deployment GitHub creates for this job's environment:), so its
+          # final status stays what the last step sets and the promotion gate can read it.
+          ID="$(jq -n --arg env "$ENVIRONMENT_INPUT" --arg rel "$RELEASE_INPUT" --arg sha "$ZIP_SHA256" \
+                  --argjson plan "$PLAN_ONLY_INPUT" \
+                  '{ref: "main", environment: $env, auto_merge: false, required_contexts: [],
+                    production_environment: true, description: ("Oli " + $rel),
+                    payload: {release: $rel, zipSha256: $sha, planOnly: $plan}}' \
+                | gh api -X POST "repos/$GITHUB_REPOSITORY/deployments" --input - --jq '.id')" \
+            || die "the GitHub deployment could not be created"
+          [[ "$ID" =~ ^[0-9]{1,20}$ ]] || die "the GitHub deployment id is not valid"
+          echo "OLI_DEPLOYMENT_ID=$ID" >> "$GITHUB_ENV"
+          jq -n --arg u "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '{state: "in_progress", auto_inactive: false, log_url: $u}' \
+            | gh api -X POST "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" --input - >/dev/null \
+            || die "the deployment status could not be set"
+
+      - name: AWS credentials for the deploy role
+        env:
+          AWS_EXTERNAL_ID: ${{ secrets.AWS_EXTERNAL_ID }}
+        run: bash tools/gh-aws-credentials.sh "$OLI_ACCOUNT_FILE" "$ENVIRONMENT_INPUT"
+
+      - name: Download and verify the release again
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          WANT_ZIP_SHA256: ${{ needs.resolve.outputs.zip_sha256 }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          umask 077
+          OUT="$(mktemp -d "$RUNNER_TEMP/oli-verified.XXXXXX")" || die "cannot create a temp dir"
+          echo "OLI_VERIFIED_DIR=$OUT" >> "$GITHUB_ENV"
+          LOG="$(bash tools/gh-fetch-release.sh "$GITHUB_REPOSITORY" "$RELEASE_INPUT" "$OLI_ENV_FILE" "$OUT")" \
+            || die "gh-fetch-release.sh refused the release (reason above)"
+          printf '%s\n' "$LOG" | head -n 1
+          ZIP="$(printf '%s\n' "$LOG" | tail -n 1 | sed -n -E 's/^ZIP_SHA256=([0-9a-f]{64})$/\1/p')"
+          [ -n "$ZIP" ] || die "could not read the verified zip SHA-256"
+          [ "$ZIP" = "$WANT_ZIP_SHA256" ] || die "the release's zip differs from the one the resolve job verified"
+          KEY_ID="$(printf '%s\n' "$LOG" | sed -n -E 's/^verified .* key=([0-9a-f]{16})$/\1/p' | head -n 1)"
+          [ -n "$KEY_ID" ] || die "could not read the signature key id"
+          echo "key_id=$KEY_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Check and unzip the package
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          umask 077
+          ZIPS=("$OLI_VERIFIED_DIR"/*.zip)
+          [ "${#ZIPS[@]}" = 1 ] && [ -f "${ZIPS[0]}" ] || die "expected one verified zip"
+          bash tools/check-zip.sh "${ZIPS[0]}" || die "the verified zip has unsafe entries"
+          PKG="$(mktemp -d "$RUNNER_TEMP/oli-pkg.XXXXXX")" || die "cannot create a temp dir"
+          echo "OLI_PKG_DIR=$PKG" >> "$GITHUB_ENV"
+          unzip -q "${ZIPS[0]}" -d "$PKG"
+          [ -f "$PKG/oli-deploy.sh" ] && [ ! -L "$PKG/oli-deploy.sh" ] || die "oli-deploy.sh is not at the package root"
+
+      - name: Preflight (node 22 or later)
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          command -v node >/dev/null 2>&1 || die "node is required on the runner (22 or later)"
+          V="$(node --version 2>/dev/null)" || die "node --version failed"
+          [[ "$V" =~ ^v([0-9]{1,4})\.[0-9]+\.[0-9]+ ]] || die "node --version did not print a version"
+          [ "${BASH_REMATCH[1]}" -ge 22 ] || die "node 22 or later is required on the runner"
+          echo "node $V"
+
+      - name: oli-deploy.sh
+        env:
+          OLI_SIGNATURE_KEY_ID: ${{ steps.fetch.outputs.key_id }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          bash tools/guard-env.sh || die "steering environment variables are set; refusing to deploy"
+          ARGS=("$OLI_STACK_ENVIRONMENT" --account "$OLI_ACCOUNT_FILE" --env "$OLI_ENV_FILE"
+                --manifest "$OLI_VERIFIED_DIR/manifest.json")
+          case "$PLAN_ONLY_INPUT" in
+            true) ARGS+=(--plan-only) ;;
+            false) ;;
+            *) die "plan_only must be true or false" ;;
+          esac
+          ARGS+=(--summary "$GITHUB_STEP_SUMMARY")
+          bash "$OLI_PKG_DIR/oli-deploy.sh" "${ARGS[@]}"
+
+      - name: Deployment status and cleanup
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          for d in "${OLI_PKG_DIR:-}" "${OLI_VERIFIED_DIR:-}"; do
+            case "$d" in "$RUNNER_TEMP"/oli-*) rm -rf "$d" ;; esac
+          done
+          if [ -z "${OLI_DEPLOYMENT_ID:-}" ]; then echo "no GitHub deployment was created"; exit 0; fi
+          [[ "$OLI_DEPLOYMENT_ID" =~ ^[0-9]{1,20}$ ]] || { echo "::error::the deployment id is not valid"; exit 1; }
+          # plan-only runs end inactive (whatever the outcome), so they never satisfy the promotion gate;
+          # a cancelled run is a failure. auto_inactive: false leaves earlier deployments' statuses alone.
+          if [ "$PLAN_ONLY_INPUT" = "true" ]; then STATE=inactive
+          elif [ "$JOB_STATUS" = "success" ]; then STATE=success
+          else STATE=failure; fi
+          jq -n --arg s "$STATE" --arg u "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '{state: $s, auto_inactive: false, log_url: $u}' \
+            | gh api -X POST "repos/$GITHUB_REPOSITORY/deployments/$OLI_DEPLOYMENT_ID/statuses" --input - >/dev/null \
+            || { echo "::error::the deployment status could not be set"; exit 1; }
+          echo "deployment status: $STATE"
