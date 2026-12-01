@@ -1,8 +1,8 @@
-# oli-deploy: deploying Oli releases to DCAS AWS accounts
+# oli-deploy: deploying Oli releases to your AWS accounts
 
-This repository deploys signed Oli releases to the DCAS AWS accounts from GitHub Actions. D2Sol publishes each
+This repository deploys signed Oli releases to your AWS accounts from GitHub Actions. D2Sol publishes each
 release here as a GitHub Release. You decide which release goes to which environment, and GitHub holds the
-deployment until the approvers you configured say yes. This guide is for the DCAS infrastructure team.
+deployment until the approvers you configured say yes. This guide is for your infrastructure team.
 
 What is in the repository:
 
@@ -10,17 +10,39 @@ What is in the repository:
 |---|---|---|
 | `.github/workflows/deploy.yml` | D2Sol (kit) | The deploy workflow. Started by hand (`workflow_dispatch`). |
 | `.github/workflows/check.yml` | D2Sol (kit) | Pull request check: environment list matches the files, every environment resolves. No AWS. |
-| `tools/`, `keys/` | D2Sol (kit) | Verifier, guards, and the pinned release public key. Change only through a kit pull request. |
-| `accounts/<tier>.env` | You | One file per AWS account: tier, role ARNs, network, shared services. |
-| `environments/<NAME>.env` | You | One file per environment. The file name is the GitHub Environment name. |
+| `tools/` | D2Sol (kit) | Verifier and guards. Change only through a kit pull request. |
+| `oli-kit.env` | You (values from D2Sol) | Your customer id, release tag prefix, the release key file and the feed package name. |
+| `keys/` | You (key from D2Sol) | The pinned D2Sol release public key that `oli-kit.env` names. |
+| `accounts/<account>.env` | You | One file per AWS account (for example `nonprod.env`, `preprod.env`, `prod.env`): account id, tier, role ARNs, network, shared services. |
+| `environments/<account>/<NAME>.env` | You | One file per environment, in the folder named after its account file. The file name is the GitHub Environment name. |
 | `.github/CODEOWNERS` | You | Who must review changes to the files above. |
 | `KIT_VERSION` | D2Sol (kit) | Kit version and `MIN_PLATFORM_VERSION`. |
 
-Kit updates overwrite the shipped `*.example` files; only your `*.env` files and `.github/CODEOWNERS` are protected. Do not keep your own values in a `.example` file.
+Kit updates overwrite the shipped `*.example` files; only your `accounts/*.env` files, everything else under
+`environments/`, `oli-kit.env`, `keys/` and `.github/CODEOWNERS` are protected. Do not keep your own values in a
+`.example` file.
 
-Files `accounts/*.env.example` and `environments/EXAMPLE.env.example` are templates. Copy a template to its real
-name and fill it in; D2Sol never overwrites your real files. `.github/CODEOWNERS` is not a template: it ships
-with `@YOUR-ORG/...` placeholders and you edit it in place (checklist item 1).
+Files `accounts/EXAMPLE.env.example`, `environments/example/EXAMPLE.env.example` and `oli-kit.env.example` are
+templates. Copy a template to its real name and fill it in; D2Sol never overwrites your real files. The account id
+in the account template (`222222222222`) is a placeholder. A template is never read by the workflow: the tools
+read only `accounts/*.env` and `environments/*/*.env`. `.github/CODEOWNERS` is not a
+template: it ships with `@YOUR-ORG/...` placeholders and you edit it in place (checklist item 1).
+
+## The customer configuration: `oli-kit.env`
+
+`oli-kit.env` at the repository root tells the tools which releases this repository trusts. D2Sol gives you the
+values (usually with the first delivery, as a seed). Every key is checked strictly before anything is downloaded;
+a refusal names the key, never the value.
+
+| Key | Example | What it decides |
+|---|---|---|
+| `CUSTOMER` | `example` | The customer id. Every `environments/*/*.env` must say the same `CUSTOMER`, and so must each release's signed manifest. |
+| `RELEASE_TAG_PREFIX` | `example-v` | Release tags are `<prefix><x.y.z>-p<x.y.z>`, e.g. `example-v1.0.0-p1.0.3`. Any other tag is refused. |
+| `RELEASE_KEY_FILE` | `keys/oli-release-example.pub` | The pinned public key every release is verified with. Must be a `.pub` file directly under `keys/`. |
+| `FEED_PACKAGE` | `oli-example` | Used only by D2Sol's publishing tool. |
+
+The file is read as data, never run. Changing `oli-kit.env` or `keys/` changes what this repository trusts, so
+`.github/CODEOWNERS` puts both under the production approvers and the D2Sol release owner.
 
 ## How a deploy works
 
@@ -49,10 +71,14 @@ Do these in order. Items marked **(prod)** are not optional for the production t
       initialise the repository with a README.
 - [ ] Branch protection (or a ruleset) on `main`: pull request required, code-owner review required, no direct
       pushes.
-- [ ] Tag ruleset for `dcas-v*`: only the D2Sol publisher account may create; nobody may update or delete.
+- [ ] Tag ruleset for `<RELEASE_TAG_PREFIX>*` (from `oli-kit.env`): only the D2Sol publisher account may create;
+      nobody may update or delete.
 - [ ] A GHES account for the D2Sol publisher with write access to `oli-deploy` and nothing else.
 - [ ] First delivery: edit `.github/CODEOWNERS` in place. It holds `@YOUR-ORG/...` placeholders, and until you replace them with your teams, required code-owner review on `main` cannot be satisfied. Name your teams: production approvers and the D2Sol release owner for
-      `accounts/prod.env`, `environments/PROD.env`, `.github/`, `tools/` and `keys/`.
+      `accounts/prod.env`, `environments/prod/`, `.github/`, `tools/`, `keys/` and `oli-kit.env`. GitHub applies
+      the last matching line, so keep the general `/accounts/` and `/environments/` lines above these.
+- [ ] First delivery: check that `oli-kit.env` and the key it names are present (D2Sol seeds both). Without
+      them every deploy and every pull request check fails.
 
 ### 2. Runners
 
@@ -82,11 +108,13 @@ Do these in order. Items marked **(prod)** are not optional for the production t
 
 - [ ] Name or create a permissions boundary policy for roles the CloudFormation service role creates.
 - [ ] Apply D2Sol's `bootstrap-account.yaml` (from the platform deploy kit). It creates `OliDeployRole<suffix>`
-      and `OliCfnServiceRole<suffix>`; use the suffix `-gh-<tier>`, so the roles are `OliDeployRole-gh-nonprod`,
-      `OliDeployRole-gh-preprod`, `OliDeployRole-gh-prod` and the matching `OliCfnServiceRole-gh-<tier>`. Trust:
-      - `oidc`: the GHES OIDC provider, with the trust pinned to
-        `repo:<owner/repo>:environment:<name>` for each environment of that tier. The stack takes at most four
-        environment names per deploy role.
+      and `OliCfnServiceRole<suffix>`; use the suffix `-gh-<account>` (the account file's name), so the roles are
+      `OliDeployRole-gh-nonprod`, `OliDeployRole-gh-preprod`, `OliDeployRole-gh-prod` and the matching
+      `OliCfnServiceRole-gh-<account>`. Trust:
+      - `oidc`: the GHES OIDC provider. `AllowedEnvironments=*` trusts
+        `repo:<owner/repo>:environment:*`, any GitHub Environment of this repository, so adding an environment
+        needs no AWS change. Use `*` only in an account that holds one tier. For prod, or wherever you want the
+        names pinned, list them instead (`repo:<owner/repo>:environment:<name>` each; at most four names).
       - `chain`: the tier's runner role plus an ExternalId.
 - [ ] Decide which shared VPC endpoints each stack reuses and set `SHARED_VPCE_MODE` and the `CREATE_*` flags in
       the account file. If the Lambda endpoint policy was edited by hand, replace it with a role-name pattern
@@ -100,13 +128,15 @@ needs its own AWS account per tier.
 
 ### 5. Account and environment files
 
-- [ ] For each account: copy `accounts/<tier>.env.example` to `accounts/<tier>.env`; fill every `TODO-FILL`; set
-      `ENVIRONMENTS` to the names of the environment files that deploy there, separated by spaces.
-- [ ] For each environment: copy `environments/EXAMPLE.env.example` to `environments/<NAME>.env` (for example
-      `PREPROD-TEST.env`); fill every `TODO-FILL`; set `ACCOUNT` to the account's id. The file name is the GitHub
-      Environment name. `ENVIRONMENT` inside the file is the stack's environment name and may differ (a file
-      `PREPROD-TEST.env` can say `ENVIRONMENT=TEST`, so an existing `TEST` stack keeps its name).
-- [ ] Exactly one account file lists each environment, and its `ACCOUNT` equals the environment file's.
+- [ ] For each AWS account: copy `accounts/EXAMPLE.env.example` to `accounts/<account>.env` (lower-case letters,
+      digits and `-`, for example `nonprod.env`); set `ACCOUNT`, `TIER`, `RUNS_ON`, `MIN_REVIEWERS` and the role
+      ARNs; fill every `TODO-FILL`. One file per AWS account; a second file for the same account only when some
+      environments need a different VPC, Entra tenant or deploy role.
+- [ ] For each environment: copy `environments/example/EXAMPLE.env.example` to `environments/<account>/<NAME>.env`
+      (for example `environments/preprod/PREPROD-TEST.env`); fill every `TODO-FILL`. The folder names the account
+      file, so the environment file does not repeat the account id. The file name is the GitHub Environment name,
+      once across all folders. `ENVIRONMENT` inside the file is the stack's environment name and may differ (a
+      file `PREPROD-TEST.env` can say `ENVIRONMENT=TEST`, so an existing `TEST` stack keeps its name).
 - [ ] Run `bash tools/gen-environment-choices.sh` to refresh the environment list in
       `.github/workflows/deploy.yml`, and commit the result. GitHub has no dynamic choices; `check.yml` fails when
       the list and the files disagree.
@@ -142,8 +172,13 @@ Create one GitHub Environment per environment file, with the same name. Protecti
 The rule "only `main` can deploy" is enforced by GitHub, not by the workflow text:
 
 - Each Environment's deployment branches are a custom policy with exactly one branch, `main`.
-- In `oidc` mode the AWS trust pins `repo:<owner/repo>:environment:<name>`, a claim only an approved job of that
-  Environment receives.
+- In `oidc` mode the AWS trust accepts only tokens of jobs that run in a GitHub Environment of this repository:
+  `repo:<owner/repo>:environment:<name>` for each listed name, or `repo:<owner/repo>:environment:*` with
+  `AllowedEnvironments=*`. With a list, only a job of a named (protected) Environment receives such a token. With
+  `*`, any Environment of the repository does, including one a workflow creates by naming it: GitHub creates a
+  missing Environment, unprotected, when a job refers to it. So with `*` anyone who can push a workflow to a
+  branch can reach that account's deploy role. Use `*` only in an account whose stacks that is acceptable for,
+  and keep prod on an explicit list.
 - `AWS_EXTERNAL_ID` is an Environment secret.
 - In `chain` mode the runner group must be restricted to `deploy.yml` on `refs/heads/main`, because the runner's
   instance role is the credential.
@@ -157,7 +192,7 @@ so a chain-mode deploy must finish within an hour. Prefer `oidc`.
 ## Deploy a release
 
 1. Actions, **deploy**, Run workflow, branch `main`.
-2. Release: a tag such as `dcas-v1.0.0-p1.0.3` (from the Releases page).
+2. Release: a tag such as `<RELEASE_TAG_PREFIX>1.0.0-p1.0.3` (from the Releases page).
 3. Environment: pick one. Leave **plan_only** off for a real deploy.
 4. Approvers approve the held job in the run. For prod, compare the zip SHA-256 in the run summary with the one in
    D2Sol's release notice before approving.
@@ -189,13 +224,16 @@ change is large. There is no separate rollback command.
 
 1. Prepare the environment in AWS: secrets, hostnames and certificate, Entra redirect URIs, OpenSearch index
    prefix and access policy, Curam properties.
-2. Copy `environments/EXAMPLE.env.example` to `environments/<NAME>.env` and fill it in.
-3. Add `<NAME>` to `ENVIRONMENTS` in the account file for its account.
-4. Run `bash tools/gen-environment-choices.sh` and commit the updated `deploy.yml`.
-5. `oidc` mode: add the environment name to the account's bootstrap stack (`AllowedEnvironments`, at most four per
-   deploy role) so the trust pins `repo:<owner/repo>:environment:<NAME>`.
-6. Create the GitHub Environment `<NAME>` with the protection for its tier (section 6).
-7. Open a pull request, get code-owner review, merge to `main`. Then run **deploy** with `plan_only`.
+2. Copy `environments/example/EXAMPLE.env.example` (or the file of a similar environment) to
+   `environments/<account>/<NAME>.env`, in the folder of the account it deploys to, and fill it in. Write the environment name once, in `ENVIRONMENT=`; the stack and table names refer to it as
+   `${ENVIRONMENT}` (for example `STACK_NAME=smart-insights-${ENVIRONMENT}`), which is the only reference the package
+   resolves. An existing stack keeps its own `ENVIRONMENT` value.
+3. Run `bash tools/gen-environment-choices.sh` and commit the updated `deploy.yml`.
+4. `oidc` mode: with `AllowedEnvironments=*` on the account's bootstrap stack nothing changes in AWS. With an
+   explicit list, add `<NAME>` to it (at most four names per deploy role) so the trust pins
+   `repo:<owner/repo>:environment:<NAME>`.
+5. Create the GitHub Environment `<NAME>` with the protection for its tier (section 6).
+6. Open a pull request, get code-owner review, merge to `main`. Then run **deploy** with `plan_only`.
 
 ## Refusals and what to do
 
@@ -203,12 +241,19 @@ A refusal names the check or the key, never the value. Fix the named item and ru
 
 | What the run says | What it means | What to do |
 |---|---|---|
+| oli-kit.env not found / CUSTOMER, RELEASE_TAG_PREFIX, RELEASE_KEY_FILE or FEED_PACKAGE ... is not valid | `oli-kit.env` is missing, or the key named is missing or malformed | Restore the values D2Sol gave you. A key file must be `keys/<name>.pub` and exist. |
+| release is not a release tag of this repository | The tag does not start with `RELEASE_TAG_PREFIX`, or is not `<prefix><x.y.z>-p<x.y.z>` | Pick a tag from the Releases page. |
+| the environment file's CUSTOMER differs from CUSTOMER in oli-kit.env | The environment file names another customer | Correct `CUSTOMER` in the environment file. |
 | The workflow fails before any step, at job setup | `OLI_RESOLVE_RUNS_ON` is not set or is not JSON | Set the repository variable (setup step 3). |
 | deploy runs only from workflow_dispatch on refs/heads/main | The run started from another branch or trigger | Run it from `main` with Run workflow. |
 | Steering environment variables refused | A runner variable such as a proxy, an AWS endpoint override or a loader variable is set | Remove it from the runner environment. Route traffic in the network instead of proxy variables. |
-| no environment file for this environment | `environments/<NAME>.env` is missing, or the case differs | Add the file; names match exactly. |
-| no account file lists this environment / more than one account file lists this environment | `ENVIRONMENTS` lists it nowhere, or in two files | List it in exactly one account file. |
-| ACCOUNT differs between the environment file and the account file | The two `ACCOUNT` values disagree | Correct one of them. |
+| no environment file for this environment | No `environments/<account>/<NAME>.env`, or the case differs | Add the file; names match exactly. |
+| more than one environment file for this environment | `<NAME>.env` is in two account folders | Keep one. |
+| the environment file's folder name is not a valid account name | The folder under `environments/` is not lower-case letters, digits and `-` | Rename the folder and its account file. |
+| no account file for the environment's folder | `accounts/<account>.env` for the folder is missing | Add the account file, or move the environment file to the right folder. |
+| an environment file is directly in environments/ | A file `environments/<NAME>.env` from the old layout | Move it to `environments/<account>/`. |
+| ACCOUNT differs between the environment file and the account file | An environment file still sets `ACCOUNT`, to another account | Remove `ACCOUNT` from the environment file. |
+| ACCOUNT is missing from the account file / ACCOUNT is not a 12-digit account id | The account file's `ACCOUNT` | Set the 12-digit account id. |
 | TIER, AWS_AUTH_MODE, RUNS_ON or AWS_REGION is not valid | A required account key is missing or malformed | Fix the key named. `RUNS_ON` is single-quoted JSON. |
 | OLI_DEPLOY_ROLE_ARN is in a different account than ACCOUNT | The role ARN is for another account | Use the account's own role ARN. |
 | prod needs MIN_REVIEWERS >= 2 | A prod account file sets fewer than 2 | Set `MIN_REVIEWERS=2` or more. |
@@ -225,7 +270,7 @@ A refusal names the check or the key, never the value. Fix the named item and ru
 | AWS_EXTERNAL_ID is not set | Chain mode without the Environment secret | Add the Environment secret (setup step 6). |
 | the job has no id-token permission / the GitHub OIDC token request failed | OIDC mode, and the OIDC token was not available | Check GHES OIDC is enabled and the job is the deploy job. |
 | the sts request failed / the new credentials are not a session of the deploy role | AWS refused the assume-role, or it returned another identity | Check the role's trust policy (environment name, issuer or runner role, ExternalId) and that the role ARN is right. |
-| the account file's ENVIRONMENTS does not list this environment | The deploy job re-resolved and found the account file changed | Fix `ENVIRONMENTS`; run again. |
+| the environment has no file in the account file's folder | The deploy job's account file is not the one for this environment's folder | Run again from `main`; the files changed under the run. |
 | zip entry refused (absolute path, `..`, symlink) | The package has an unsafe entry | Do not deploy. Tell D2Sol. |
 | Fork pull requests fail check.yml | Repository variables are not passed to forks, so `OLI_RESOLVE_RUNS_ON` is empty | Expected: it fails closed. Open the pull request from a branch of this repository. |
 
@@ -235,5 +280,7 @@ which is after the approval. Fill every one before approving.
 ## Receiving kit updates
 
 D2Sol delivers kit updates as a pull request on a branch named `kit/<version>-<commit>`. The pull request changes
-only D2Sol-owned files (workflows, `tools/`, `keys/`, `KIT_VERSION`, this guide) and adds any missing template.
-Your account files, environment files and `CODEOWNERS` are not touched. Review and merge it like any other change.
+only D2Sol-owned files (workflows, `tools/`, `KIT_VERSION`, this guide) and adds any missing template.
+Your account files, environment files, `oli-kit.env`, `keys/` and `CODEOWNERS` are not touched. Review and merge it
+like any other change. A new release key is a change to `keys/` and `oli-kit.env` that you make or review
+yourselves, through a pull request.
