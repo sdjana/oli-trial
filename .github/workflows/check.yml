@@ -1,5 +1,7 @@
-# Pull-request check: the deploy.yml environment choices match environments/*.env, and every environment file
-# is a release environment that resolves to exactly one account file. No AWS calls and no credentials.
+# Pull-request check: oli-kit.env is valid, the deploy.yml environment choices match environments/<account>/*.env
+# (each name once), and every environment file is a release environment of this customer that resolves to the
+# account file its folder names.
+# No AWS calls and no credentials.
 name: check
 
 on:
@@ -23,24 +25,45 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Environment choices match environments/*.env
+      - name: Environment choices match environments/*/*.env
         run: bash tools/gen-environment-choices.sh --check
+
+      - name: Kit configuration (oli-kit.env and the release key it names)
+        run: bash tools/gh-kit-config.sh >/dev/null
+
+      # deliver-kit never rewrites an existing CODEOWNERS, so a repository set up before oli-kit.env existed would
+      # leave it, and the trusted release keys, without a code owner.
+      - name: CODEOWNERS covers oli-kit.env and keys/
+        run: |
+          for p in '/oli-kit\.env' '/keys/'; do
+            grep -Eq "^${p}[[:space:]]+@" .github/CODEOWNERS || { echo "::error::.github/CODEOWNERS has no owner line for ${p//\\/}"; exit 1; }
+          done
 
       - name: Lint environment files
         run: |
           fail=0 n=0
           err() { echo "::error::$1: $2"; fail=1; }
+          CFG="$(bash tools/gh-kit-config.sh)" || { echo "::error::oli-kit.env is missing or not valid (reason above)"; exit 1; }
+          KIT_CUSTOMER="$(printf '%s\n' "$CFG" | sed -n 's/^CUSTOMER=//p')"
           for f in environments/*.env; do
+            [ -f "$f" ] || continue
+            echo "::error::an environment file is directly in environments/ (move it to environments/<account>/)"; fail=1
+          done
+          SEEN=" "
+          for f in environments/*/*.env; do
             [ -f "$f" ] || continue
             name="$(basename "$f" .env)"
             [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || { echo "::error::an environment file name is not valid"; fail=1; continue; }
             n=$((n+1))
-            ACCOUNT="$(bash tools/env-value.sh ACCOUNT "$f")" || { err "$name" "ACCOUNT could not be read"; continue; }
+            key="$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')"
+            case "$SEEN" in *" $key "*) err "$name" "more than one environment file for this environment"; continue ;; esac
+            SEEN="$SEEN$key "
             CUSTOMER="$(bash tools/env-value.sh CUSTOMER "$f")" || { err "$name" "CUSTOMER could not be read"; continue; }
             DEPLOY_CLASS="$(bash tools/env-value.sh DEPLOY_CLASS "$f")" || { err "$name" "DEPLOY_CLASS could not be read"; continue; }
-            [ -n "$ACCOUNT" ] || err "$name" "ACCOUNT is missing"
             [ -n "$CUSTOMER" ] || err "$name" "CUSTOMER is missing"
+            [ "$CUSTOMER" = "$KIT_CUSTOMER" ] || err "$name" "CUSTOMER differs from CUSTOMER in oli-kit.env"
             [ "$DEPLOY_CLASS" = "release" ] || err "$name" "DEPLOY_CLASS must be release"
+            # gh-resolve.sh also checks the folder, its account file and ACCOUNT (when the file still sets it)
             bash tools/gh-resolve.sh "$name" >/dev/null || err "$name" "does not resolve with gh-resolve.sh (reason above)"
           done
           echo "$n environment file(s) checked"

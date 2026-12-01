@@ -1,34 +1,39 @@
 #!/usr/bin/env bash
 # gh-fetch-release.sh <owner/repo> <tag> <env file> <out dir>
 # Downloads a published release and verifies it with the kit's own key before anything uses it:
-#   tag pattern (before any gh call) -> release is not a draft and has exactly manifest.json, SHA256SUMS,
-#   SHA256SUMS.sig and one .zip -> download into a fresh private dir -> verify-release.sh (signature, checksums,
-#   customer) into <out dir> -> deploy-class-guard.sh -> gh-package-gate.sh -> the tag names the manifest's
-#   versions. The key and KIT_VERSION come from this kit (the parent of this script's directory), never from
-#   the download. stdout: verify-release.sh's line, then ZIP_SHA256=<hex> as the last line.
+#   oli-kit.env and the tag pattern built from its RELEASE_TAG_PREFIX (before any gh call; gh-kit-config.sh)
+#   -> the environment file's CUSTOMER equals oli-kit.env's CUSTOMER -> release is not a draft and has exactly
+#   manifest.json, SHA256SUMS, SHA256SUMS.sig and one .zip -> download into a fresh private dir ->
+#   verify-release.sh (signature, checksums, manifest customer = CUSTOMER) into <out dir> -> deploy-class-guard.sh
+#   -> gh-package-gate.sh -> the tag names the manifest's versions. oli-kit.env, the key it names
+#   (RELEASE_KEY_FILE) and KIT_VERSION come from this kit (the parent of this script's directory), never from the
+#   download or the current directory. stdout: verify-release.sh's line, then ZIP_SHA256=<hex> as the last line.
 # The download dir is removed on every exit; <out dir> is emptied when a check after verification refuses.
 set -euo pipefail
 die() { echo "gh-fetch-release.sh: $*" >&2; exit 1; }
 
 [ $# -eq 4 ] || die "usage: gh-fetch-release.sh <owner/repo> <tag> <env file> <out dir>"
 REPO="$1" TAG="$2" ENV_FILE="$3" OUT="$4"
-[[ "$TAG" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] \
-  || die "the release tag is not a dcas-v<x.y.z>-p<x.y.z> tag"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+KIT="$(cd "$HERE/.." && pwd)"
+CFG="$(bash "$HERE/gh-kit-config.sh" --root "$KIT" --tag "$TAG")" \
+  || die "oli-kit.env or the release tag was refused (reason above)"
+cfg() { printf '%s\n' "$CFG" | sed -n "s/^$1=//p" | head -n 1; }
+KIT_CUSTOMER="$(cfg CUSTOMER)" PREFIX="$(cfg RELEASE_TAG_PREFIX)" KEY="$(cfg RELEASE_KEY)"
+[ -n "$KIT_CUSTOMER" ] && [ -n "$PREFIX" ] && [ -n "$KEY" ] || die "gh-kit-config.sh gave no CUSTOMER, RELEASE_TAG_PREFIX or key"
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$ ]] || die "the repository is not owner/name"
 [ -n "$OUT" ] || die "the out dir is empty"
 [ -f "$ENV_FILE" ] || die "environment file not found"
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-KIT="$(cd "$HERE/.." && pwd)"
-KEY="$KIT/keys/oli-release-dcas.pub"
 KITV="$KIT/KIT_VERSION"
-[ -f "$KEY" ] || die "the kit has no keys/oli-release-dcas.pub"
+[ -f "$KEY" ] || die "the kit has no release key (RELEASE_KEY_FILE)"
 [ -f "$KITV" ] || die "the kit has no KIT_VERSION"
 command -v gh >/dev/null 2>&1 || die "gh is required"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
 CUSTOMER="$(bash "$HERE/env-value.sh" CUSTOMER "$ENV_FILE")" || die "CUSTOMER could not be read from the environment file"
 [ -n "$CUSTOMER" ] || die "CUSTOMER is missing from the environment file"
+[ "$CUSTOMER" = "$KIT_CUSTOMER" ] || die "the environment file's CUSTOMER differs from CUSTOMER in oli-kit.env"
 
 umask 077
 DL="$(mktemp -d)" || die "cannot create a download dir"
@@ -68,7 +73,7 @@ M="$OUT/manifest.json"
 # this script's stdout is captured by the workflow (and discarded when it fails)
 bash "$HERE/deploy-class-guard.sh" "$ENV_FILE" "$M" - >&2 || die "the deploy-class guard refused the release"
 bash "$HERE/gh-package-gate.sh" "$M" "$KITV" >&2 || die "the package gate refused the release"
-WANT="$(jq -r '"dcas-v" + (.customerVersion | strings) + "-p" + (.platformVersion | strings)' "$M" 2>/dev/null)" \
+WANT="$(jq -r --arg p "$PREFIX" '$p + (.customerVersion | strings) + "-p" + (.platformVersion | strings)' "$M" 2>/dev/null)" \
   || die "the manifest has no customerVersion/platformVersion"
 [ "$WANT" = "$TAG" ] || die "the release tag does not match the manifest's customerVersion and platformVersion"
 jq -e --arg s "$ZIPSHA" '.zipSha256 == $s' "$M" >/dev/null 2>&1 || die "the manifest zipSha256 does not match the verified zip"

@@ -1,11 +1,11 @@
 # Template. Replace the placeholder teams with your own, then require code-owner review on main
 # (branch protection or ruleset). Put the production approvers and the D2Sol release owner on the paths that
 # decide who can deploy where.
-/accounts/prod.env        @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
-/environments/PROD.env    @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
+/accounts/                @YOUR-ORG/oli-infrastructure
+/environments/            @YOUR-ORG/oli-infrastructure
+/accounts/d2sol-prod.env        @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
+/environments/d2sol-prod/  @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
 /.github/                 @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
 /tools/                   @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
 /keys/                    @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner
-# Everything else in accounts/ and environments/:
-/accounts/                @YOUR-ORG/oli-infrastructure
-/environments/            @YOUR-ORG/oli-infrastructure
+/oli-kit.env              @YOUR-ORG/oli-prod-approvers @YOUR-ORG/d2sol-release-owner

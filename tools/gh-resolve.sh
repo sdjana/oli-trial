@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gh-resolve.sh <environment> [--root <repo dir>]
-# Resolves a GitHub Environment name to its env file and its account file and prints
-# KEY=VALUE lines. Files are read as data (env-value.sh). A refusal names the key or
-# check, never the value.
+# Resolves a GitHub Environment name to its env file environments/<account>/<NAME>.env and its account file
+# accounts/<account>.env (the folder names the account file) and prints KEY=VALUE lines. ACCOUNT comes from the
+# account file. Files are read as data (env-value.sh). A refusal names the key or check, never the value.
 set -euo pipefail
 die() { echo "gh-resolve.sh: $*" >&2; exit 1; }
 
@@ -20,10 +20,22 @@ done
 [ -n "$ROOT" ] || ROOT="$HERE/.."
 ROOT="$(cd "$ROOT" 2>/dev/null && pwd)" || die "root directory not found"
 
-ENV_FILE="$ROOT/environments/$GH_ENV.env"
-[ -f "$ENV_FILE" ] || die "no environment file for this environment"
-# exact-case match even on case-insensitive filesystems
-[ -n "$(ls "$ROOT/environments" | grep -Fx -- "$GH_ENV.env")" ] || die "no environment file for this environment"
+# environments/<account>/<NAME>.env: the folder names the account file accounts/<account>.env. Exact-case
+# matches even on case-insensitive filesystems (names are compared, not looked up).
+FOLDER="" COUNT=0 d=""
+for d in "$ROOT"/environments/*/; do
+  [ -d "$d" ] || continue
+  if [ -f "$d$GH_ENV.env" ] && [ -n "$(ls "$d" | grep -Fx -- "$GH_ENV.env")" ]; then
+    FOLDER="$(basename "$d")"; COUNT=$((COUNT+1))
+  fi
+done
+[ "$COUNT" -ge 1 ] || die "no environment file for this environment"
+[ "$COUNT" -eq 1 ] || die "more than one environment file for this environment"
+[[ "$FOLDER" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "the environment file's folder name is not a valid account name"
+ENV_FILE="$ROOT/environments/$FOLDER/$GH_ENV.env"
+ACCOUNT_FILE="$ROOT/accounts/$FOLDER.env"
+{ [ -f "$ACCOUNT_FILE" ] && [ -n "$(ls "$ROOT/accounts" | grep -Fx -- "$FOLDER.env")" ]; } \
+  || die "no account file for the environment's folder"
 
 val() { # val <KEY> <file>
   local v rc=0
@@ -35,28 +47,18 @@ val() { # val <KEY> <file>
 STACK_ENV="$(val ENVIRONMENT "$ENV_FILE")"
 [ -n "$STACK_ENV" ] || die "ENVIRONMENT is missing from the environment file"
 [[ "$STACK_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "ENVIRONMENT is not valid"
-ACCOUNT="$(val ACCOUNT "$ENV_FILE")"
-[ -n "$ACCOUNT" ] || die "ACCOUNT is missing from the environment file"
 CUSTOMER="$(val CUSTOMER "$ENV_FILE")"
 [ -n "$CUSTOMER" ] || die "CUSTOMER is missing from the environment file"
 [[ "$CUSTOMER" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "CUSTOMER is not valid"
 
-ACCOUNT_FILE="" COUNT=0
-f="" envs="" e=""
-for f in "$ROOT"/accounts/*.env; do
-  [ -f "$f" ] || continue
-  envs="$(val ENVIRONMENTS "$f")"
-  set -f
-  for e in $envs; do
-    if [ "$e" = "$GH_ENV" ]; then ACCOUNT_FILE="$f"; COUNT=$((COUNT+1)); break; fi
-  done
-  set +f
-done
-[ "$COUNT" -ge 1 ] || die "no account file lists this environment"
-[ "$COUNT" -eq 1 ] || die "more than one account file lists this environment"
-
-A_ACCOUNT="$(val ACCOUNT "$ACCOUNT_FILE")"
-[ "$A_ACCOUNT" = "$ACCOUNT" ] || die "ACCOUNT differs between the environment file and the account file"
+# ACCOUNT comes from the account file. An environment file need not name it; when it still does, it must agree.
+ACCOUNT="$(val ACCOUNT "$ACCOUNT_FILE")"
+[ -n "$ACCOUNT" ] || die "ACCOUNT is missing from the account file"
+[[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "ACCOUNT is not a 12-digit account id"
+E_ACCOUNT="$(val ACCOUNT "$ENV_FILE")"
+if [ -n "$E_ACCOUNT" ] && [ "$E_ACCOUNT" != "$ACCOUNT" ]; then
+  die "ACCOUNT differs between the environment file and the account file"
+fi
 
 TIER="$(val TIER "$ACCOUNT_FILE")"
 case "$TIER" in nonprod|preprod|prod) ;; *) die "TIER must be nonprod, preprod or prod" ;; esac

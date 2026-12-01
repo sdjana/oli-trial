@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gh-promotion-gate.sh <owner/repo> <release> <zipSha256> [--root <dir>]
-# Passes only when the same release and zip last succeeded in a pre-prod environment.
+# Passes only when the same release and zip last succeeded in a pre-prod environment. --root (default: the parent
+# of this script's directory) is the repository whose oli-kit.env and environment and account files are read.
 # Only deployments created by the workflow (GITHUB_TOKEN, creator login github-actions[bot]) count: a user with
 # write access can create a deployment through the API, and that one must not open the gate.
 set -euo pipefail
@@ -16,10 +17,11 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$SHA" ] || die "usage: gh-promotion-gate.sh <owner/repo> <release> <zipSha256> [--root <dir>]"
 [[ "$REPO" =~ ^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$ ]] || die "repository is not valid"
-[[ "$REL" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] || die "release tag is not valid"
 [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || die "zipSha256 is not valid"
 ROOT_ARGS=()
 [ -z "$ROOT" ] || ROOT_ARGS=(--root "$ROOT")
+# the release tag pattern comes from oli-kit.env (RELEASE_TAG_PREFIX) at the same root gh-resolve.sh reads
+bash "$HERE/gh-kit-config.sh" ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} --tag "$REL" >/dev/null || die "release tag is not valid"
 
 REFUSE="no successful pre-prod deployment of this release and zip"
 RAW="$(gh api --paginate "repos/$REPO/deployments?per_page=100")" || die "could not list deployments"

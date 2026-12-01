@@ -16,11 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: Release tag, e.g. dcas-v1.0.0-p1.0.3
+        description: Release tag, <RELEASE_TAG_PREFIX from oli-kit.env><x.y.z>-p<x.y.z>, e.g. acme-v1.0.0-p1.0.3
         required: true
         type: string
       environment:
-        description: Environment (environments/<name>.env)
+        description: Environment (environments/<account>/<name>.env)
         required: true
         type: choice
         options:
@@ -87,8 +87,9 @@ jobs:
         id: resolve
         run: |
           die() { echo "::error::$*"; exit 1; }
-          [[ "$RELEASE_INPUT" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] \
-            || die "release is not a dcas-v<x.y.z>-p<x.y.z> tag"
+          # the tag pattern comes from oli-kit.env (RELEASE_TAG_PREFIX): <prefix><x.y.z>-p<x.y.z>
+          bash tools/gh-kit-config.sh --tag "$RELEASE_INPUT" >/dev/null \
+            || die "release is not a release tag of this repository (oli-kit.env; reason above)"
           case "$PLAN_ONLY_INPUT" in true|false) ;; *) die "plan_only must be true or false" ;; esac
           R="$(bash tools/gh-resolve.sh "$ENVIRONMENT_INPUT")" || die "gh-resolve.sh refused the environment (reason above)"
           get() { printf '%s\n' "$R" | sed -n "s/^$1=//p" | head -n 1; }
@@ -101,6 +102,10 @@ jobs:
           [[ "$MINREV" =~ ^[0-9]{1,3}$ ]] || die "MIN_REVIEWERS is not valid"
           case "$RUNS_ON" in ""|*$'\n'*) die "RUNS_ON is not one line" ;; esac
           printf '%s' "$RUNS_ON" | jq -e 'type == "string" or type == "object"' >/dev/null 2>&1 || die "RUNS_ON is not JSON"
+          ENV_FILE="$(get ENV_FILE)"
+          case "$ENV_FILE" in "$GITHUB_WORKSPACE"/*) ;; *) die "the resolved environment file is outside the workspace" ;; esac
+          case "$ENV_FILE" in *$'\n'*) die "the resolved environment file path is not one line" ;; esac
+          echo "OLI_RESOLVE_ENV_FILE=$ENV_FILE" >> "$GITHUB_ENV"
           {
             echo "account=$ACCOUNT"
             echo "tier=$TIER"
@@ -127,7 +132,7 @@ jobs:
           umask 077
           OUT="$(mktemp -d "$RUNNER_TEMP/oli-verified.XXXXXX")" || die "cannot create a temp dir"
           echo "OLI_RESOLVE_DIR=$OUT" >> "$GITHUB_ENV"
-          LOG="$(bash tools/gh-fetch-release.sh "$GITHUB_REPOSITORY" "$RELEASE_INPUT" "environments/$ENVIRONMENT_INPUT.env" "$OUT")" \
+          LOG="$(bash tools/gh-fetch-release.sh "$GITHUB_REPOSITORY" "$RELEASE_INPUT" "$OLI_RESOLVE_ENV_FILE" "$OUT")" \
             || die "gh-fetch-release.sh refused the release (reason above)"
           ZIP="$(printf '%s\n' "$LOG" | tail -n 1 | sed -n -E 's/^ZIP_SHA256=([0-9a-f]{64})$/\1/p')"
           KEY_ID="$(printf '%s\n' "$LOG" | sed -n -E 's/^verified .* key=([0-9a-f]{16})$/\1/p' | head -n 1)"
@@ -215,8 +220,9 @@ jobs:
           WANT_STACK_ENVIRONMENT: ${{ needs.resolve.outputs.stack_environment }}
         run: |
           die() { echo "::error::$*"; exit 1; }
-          [[ "$RELEASE_INPUT" =~ ^dcas-v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}-p[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] \
-            || die "release is not a dcas-v<x.y.z>-p<x.y.z> tag"
+          # the tag pattern comes from oli-kit.env (RELEASE_TAG_PREFIX): <prefix><x.y.z>-p<x.y.z>
+          bash tools/gh-kit-config.sh --tag "$RELEASE_INPUT" >/dev/null \
+            || die "release is not a release tag of this repository (oli-kit.env; reason above)"
           case "$PLAN_ONLY_INPUT" in true|false) ;; *) die "plan_only must be true or false" ;; esac
           R="$(bash tools/gh-resolve.sh "$ENVIRONMENT_INPUT")" || die "gh-resolve.sh refused the environment (reason above)"
           get() { printf '%s\n' "$R" | sed -n "s/^$1=//p" | head -n 1; }

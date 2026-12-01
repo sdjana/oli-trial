@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # gh-aws-credentials.sh <account file> <environment>
+# The account file is accounts/<account>.env and the environment's file must be environments/<account>/<NAME>.env.
 # Gets short-lived credentials for the account's deploy role and hands them to later steps of the job.
 #   chain: the runner's own credentials call sts assume-role with the ExternalId (secret AWS_EXTERNAL_ID),
 #          1 h session (the STS role-chaining cap).
@@ -27,12 +28,15 @@ val() { # val <KEY>: a value of the account file, read as data
 }
 ACCOUNT="$(val ACCOUNT)"
 [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || die "ACCOUNT is not a 12-digit account id"
-ENVS="$(val ENVIRONMENTS)"
-LISTED=0
-set -f
-for e in $ENVS; do [ "$e" = "$GH_ENV" ] && LISTED=1; done
-set +f
-[ "$LISTED" -eq 1 ] || die "the account file's ENVIRONMENTS does not list this environment"
+# the account file accounts/<account>.env must be the one for this environment: environments/<account>/<NAME>.env
+# exists beside accounts/ (exact case)
+FOLDER="$(basename "$ACCOUNT_FILE")"
+case "$FOLDER" in *.env) FOLDER="${FOLDER%.env}" ;; *) die "the account file is not <account>.env" ;; esac
+[[ "$FOLDER" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "the account file's name is not a valid account name"
+EDIR="$(cd "$(dirname "$ACCOUNT_FILE")/../environments/$FOLDER" 2>/dev/null && pwd)" \
+  || die "the environment has no file in the account file's folder"
+{ [ -f "$EDIR/$GH_ENV.env" ] && [ -n "$(ls "$EDIR" | grep -Fx -- "$GH_ENV.env")" ]; } \
+  || die "the environment has no file in the account file's folder"
 MODE="$(val AWS_AUTH_MODE)"
 case "$MODE" in chain|oidc) ;; *) die "AWS_AUTH_MODE must be chain or oidc" ;; esac
 REGION="$(val AWS_REGION)"

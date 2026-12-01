@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # gen-environment-choices.sh [--check] [--root <repo dir>]
 # Writes the `options:` list of the `environment` input in .github/workflows/deploy.yml from the file names of
-# environments/*.env (*.env only, sorted in C order). GitHub has no dynamic choices, so the list is committed and
-# check.yml runs --check on every pull request. No env files -> `options: []`.
+# environments/<account>/<NAME>.env (*.env only, sorted in C order). Refused: a file directly in environments/,
+# an account folder name that is not valid, one name in two folders (compared ignoring case: GitHub Environment
+# names are case-insensitive). GitHub has no dynamic choices, so the list is committed and check.yml runs --check
+# on every pull request. No env files -> `options: []`.
 # The block is found by its exact layout (on: / workflow_dispatch: / inputs: / environment: / options: at
 # indents 0/2/4/6/8, items at 10); every other byte of the file is kept. --check: exit 1 when the committed list
 # differs, nothing is written.
@@ -26,10 +28,17 @@ WF="$ROOT/.github/workflows/deploy.yml"
 NAMES=""
 for f in "$ROOT"/environments/*.env; do
   [ -f "$f" ] || continue
+  die "an environment file is directly in environments/ (move it to environments/<account>/)"
+done
+for f in "$ROOT"/environments/*/*.env; do
+  [ -f "$f" ] || continue
+  a="$(basename "$(dirname "$f")")"
+  [[ "$a" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "an environments/ folder name is not a valid account name"
   n="$(basename "$f" .env)"
   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die "an environment file name is not a valid environment name"
   NAMES="$NAMES$n"$'\n'
 done
+[ -z "$(printf '%s' "$NAMES" | LC_ALL=C tr '[:lower:]' '[:upper:]' | LC_ALL=C sort | uniq -d)" ] || die "more than one environment file for one environment name"
 NAMES="$(printf '%s' "$NAMES" | LC_ALL=C sort)"
 
 TMP="$(mktemp "$WF.XXXXXX")" || die "cannot create a temp file"
@@ -65,7 +74,7 @@ NAMES="$NAMES" awk '
 ' "$WF" > "$TMP" || die "deploy.yml has no single options list under on.workflow_dispatch.inputs.environment"
 
 if [ "$CHECK" -eq 1 ]; then
-  cmp -s "$WF" "$TMP" || die "the environment choices in deploy.yml differ from environments/*.env (run tools/gen-environment-choices.sh)"
+  cmp -s "$WF" "$TMP" || die "the environment choices in deploy.yml differ from environments/*/*.env (run tools/gen-environment-choices.sh)"
   echo "environment choices are up to date"
   exit 0
 fi
